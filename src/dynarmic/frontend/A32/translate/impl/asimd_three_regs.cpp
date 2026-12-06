@@ -27,6 +27,16 @@ enum class WidenBehaviour {
     Both,
 };
 
+enum class HighHalfOperation {
+    Add,
+    Subtract,
+};
+
+enum class Rounding {
+    None,
+    Round,
+};
+
 template<bool WithDst, typename Callable>
 bool BitwiseInstruction(TranslatorVisitor& v, bool D, size_t Vn, size_t Vd, bool N, bool Q, bool M, size_t Vm, Callable fn) {
     if (Q && (mcl::bit::get_bit<0>(Vd) || mcl::bit::get_bit<0>(Vn) || mcl::bit::get_bit<0>(Vm))) {
@@ -236,6 +246,41 @@ bool WideInstruction(TranslatorVisitor& v, bool U, bool D, size_t sz, size_t Vn,
     const auto wide_n = U ? v.ir.VectorZeroExtend(esize, reg_n) : v.ir.VectorSignExtend(esize, reg_n);
     const auto wide_m = U ? v.ir.VectorZeroExtend(esize, reg_m) : v.ir.VectorSignExtend(esize, reg_m);
     const auto result = fn(esize * 2, reg_d, widen_first ? wide_n : reg_n, wide_m);
+
+    v.ir.SetVector(d, result);
+    return true;
+}
+
+// Dd[i] = high half of (Qn[i] +/- Qm[i]), where the elements of Qn and Qm are twice the size of those of Dd.
+bool HighHalfNarrowing(TranslatorVisitor& v, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm, HighHalfOperation operation, Rounding rounding) {
+    if (sz == 0b11) {
+        return v.DecodeError();
+    }
+
+    if (mcl::bit::get_bit<0>(Vn) || mcl::bit::get_bit<0>(Vm)) {
+        return v.UndefinedInstruction();
+    }
+
+    const size_t esize = 8U << sz;
+    const size_t source_esize = 2 * esize;
+    const auto d = ToVector(false, Vd, D);
+    const auto m = ToVector(true, Vm, M);
+    const auto n = ToVector(true, Vn, N);
+
+    const auto reg_n = v.ir.GetVector(n);
+    const auto reg_m = v.ir.GetVector(m);
+    auto wide_result = operation == HighHalfOperation::Add ? v.ir.VectorAdd(source_esize, reg_n, reg_m)
+                                                           : v.ir.VectorSub(source_esize, reg_n, reg_m);
+
+    if (rounding == Rounding::Round) {
+        // Adding half of the discarded low half rounds the high half to nearest.
+        const u64 round_value = u64(1) << (esize - 1);
+        const auto round_const = v.ir.VectorBroadcast(source_esize, v.I(source_esize, round_value));
+        wide_result = v.ir.VectorAdd(source_esize, wide_result, round_const);
+    }
+
+    const auto high_halves = v.ir.VectorLogicalShiftRight(source_esize, wide_result, static_cast<u8>(esize));
+    const auto result = v.ir.VectorNarrow(source_esize, high_halves);
 
     v.ir.SetVector(d, result);
     return true;
@@ -911,8 +956,24 @@ bool TranslatorVisitor::asimd_VSUBL(bool U, bool D, size_t sz, size_t Vn, size_t
     });
 }
 
+bool TranslatorVisitor::asimd_VADDHN(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm) {
+    return HighHalfNarrowing(*this, D, sz, Vn, Vd, N, M, Vm, HighHalfOperation::Add, Rounding::None);
+}
+
+bool TranslatorVisitor::asimd_VRADDHN(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm) {
+    return HighHalfNarrowing(*this, D, sz, Vn, Vd, N, M, Vm, HighHalfOperation::Add, Rounding::Round);
+}
+
 bool TranslatorVisitor::asimd_VABAL(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm) {
     return AbsoluteDifferenceLong(*this, U, D, sz, Vn, Vd, N, M, Vm, AccumulateBehavior::Accumulate);
+}
+
+bool TranslatorVisitor::asimd_VSUBHN(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm) {
+    return HighHalfNarrowing(*this, D, sz, Vn, Vd, N, M, Vm, HighHalfOperation::Subtract, Rounding::None);
+}
+
+bool TranslatorVisitor::asimd_VRSUBHN(bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm) {
+    return HighHalfNarrowing(*this, D, sz, Vn, Vd, N, M, Vm, HighHalfOperation::Subtract, Rounding::Round);
 }
 
 bool TranslatorVisitor::asimd_VABDL(bool U, bool D, size_t sz, size_t Vn, size_t Vd, bool N, bool M, size_t Vm) {
